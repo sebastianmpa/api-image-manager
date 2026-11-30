@@ -157,6 +157,12 @@ def _taskhub_url() -> str:
     return os.getenv("TASKHUB_API_URL", "http://10.1.10.124:3002").rstrip("/")
 
 
+def _taskhub_headers() -> dict:
+    """task-hub exige el header x-api-key (variable TASKHUB_API_KEY en el .env)."""
+    api_key = (os.getenv("TASKHUB_API_KEY") or "").strip()
+    return {"x-api-key": api_key} if api_key else {}
+
+
 def _utc_to_local(value: Optional[str]) -> Optional[datetime]:
     """ISO UTC de task-hub ('2026-11-03T12:37:22.966Z') -> hora local del servidor, igual que image_manager_stats."""
     if not value:
@@ -205,8 +211,14 @@ def fetch_review_records(task_type: str = TASK_TYPE) -> list:
         response = requests.get(
             f"{_taskhub_url()}/api/item-approval/v1",
             params={"page": page, "limit": PAGE_SIZE, "task_type": task_type},
+            headers=_taskhub_headers(),
             timeout=30,
         )
+        if response.status_code in (401, 403):
+            raise RuntimeError(
+                f"task-hub respondió {response.status_code}: revisa TASKHUB_API_KEY en el .env"
+                + ("" if _taskhub_headers() else " (no está configurada)")
+            )
         response.raise_for_status()
         data = response.json()
         records.extend(data.get("items") or [])
