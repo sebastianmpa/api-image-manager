@@ -21,7 +21,7 @@ if not BIGCOMMERCE_API_KEY or BIGCOMMERCE_API_KEY == "test-api-key-12345":
 
 # API Key para las fotos que sube el equipo de Warehouse desde el teléfono.
 # Sin valor por defecto: si no está definida, el endpoint responde 503.
-WAREHOUSE_API_KEY = os.getenv("WAREHOUSE_API_KEY", "")
+WAREHOUSE_API_KEY = os.getenv("WAREHOUSE_API_KEY", "").strip()
 
 # ==================== CONFIGURACIÓN DE BD ====================
 
