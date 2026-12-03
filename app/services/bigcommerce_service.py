@@ -417,6 +417,83 @@ def upload_product_image(
         return False, str(e)
 
 
+# ==================== IMÁGENES DE SITIOS EXTERNOS ====================
+
+# Dominios desde donde BigCommerce sí descarga sin problema (nuestro Spaces)
+OWN_IMAGE_HOSTS = ("digitaloceanspaces.com",)
+_BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                  "Chrome/124.0 Safari/537.36",
+    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+_rehost_cache: Dict[str, str] = {}
+
+
+def _download_image(url: str, attempts: int = 3) -> bytes:
+    """Descarga la imagen como lo haría un navegador, con reintentos."""
+    import time
+    last_error = None
+    for attempt in range(1, attempts + 1):
+        try:
+            resp = requests.get(url, headers=_BROWSER_HEADERS, timeout=20)
+            if resp.status_code == 200 and resp.content:
+                return resp.content
+            last_error = f"status={resp.status_code}"
+        except Exception as e:
+            last_error = str(e)
+        time.sleep(attempt)  # 1 s, 2 s...
+    raise RuntimeError(f"No se pudo descargar la imagen tras {attempts} intentos ({last_error})")
+
+
+def _to_jpeg(data: bytes) -> bytes:
+    """Valida que sea una imagen y la deja en JPEG (BigCommerce no acepta webp/avif); transparencia → fondo blanco."""
+    import io
+    from PIL import Image
+    img = Image.open(io.BytesIO(data))
+    img.load()
+    if img.mode in ("RGBA", "LA", "P"):
+        img = img.convert("RGBA")
+        background = Image.new("RGB", img.size, (255, 255, 255))
+        background.paste(img, mask=img.split()[-1])
+        img = background
+    elif img.mode != "RGB":
+        img = img.convert("RGB")
+    out = io.BytesIO()
+    img.save(out, format="JPEG", quality=92, optimize=True)
+    return out.getvalue()
+
+
+def rehost_external_image(image_url: str, brand: str, sku: str, task_id: str = "") -> str:
+    """
+    Si la imagen no está en nuestro Spaces, la descarga, la valida, la pasa a JPEG y la sube a
+    Spaces; devuelve esa URL para dársela a BigCommerce. Si algo falla devuelve la URL original
+    (se intenta igual con ella) para no empeorar el caso actual.
+    """
+    from urllib.parse import urlparse
+    import hashlib
+    import re
+
+    host = (urlparse(image_url).hostname or "").lower()
+    if not host or any(host.endswith(own) for own in OWN_IMAGE_HOSTS):
+        return image_url
+    if image_url in _rehost_cache:
+        return _rehost_cache[image_url]
+
+    try:
+        from app.services.spaces_service import upload_image_to_spaces
+        jpeg = _to_jpeg(_download_image(image_url))
+        safe = re.sub(r"[^A-Za-z0-9-]+", "-", f"{brand}_{sku}").strip("-")
+        digest = hashlib.sha1(image_url.encode("utf-8")).hexdigest()[:12]
+        new_url = upload_image_to_spaces(jpeg, f"rehost_{safe}_{digest}.jpg", "image/jpeg")
+        logger.info(f"[{task_id}] Imagen externa ({host}) copiada a Spaces: {new_url}")
+        _rehost_cache[image_url] = new_url
+        return new_url
+    except Exception as e:
+        logger.error(f"[{task_id}] No se pudo copiar la imagen externa {image_url} a Spaces: {e}")
+        return image_url
+
+
 # ==================== CUSTOM FIELDS (v3) ====================
 
 def _get_custom_fields(
@@ -605,6 +682,12 @@ def process_bigcommerce_image_update(
     summary["products_found"] = len(products)
     summary["product_url"] = build_product_url(products)
 
+    # Imágenes de sitios externos (Amazon, eBay, fabricantes...): BigCommerce las descarga desde sus
+    # servidores y esos sitios suelen bloquearlo. Se descargan aquí una sola vez y se suben a nuestro
+    # Spaces; a BigCommerce se le pasa esa copia.
+    upload_url = rehost_external_image(processed_image_url, brand, sku, task_id)
+    summary["bigcommerce_image_url"] = upload_url
+
     # 2. Procesar cada producto (puede estar en varias tiendas); las tiendas son independientes
     # entre sí, así que se procesan en paralelo
     def _update_store(product):
@@ -673,14 +756,14 @@ def process_bigcommerce_image_update(
 
             # 6. Subir la imagen procesada nueva (description = PRODUCTNAME del producto)
             product_name = product.get("PRODUCTNAME", f"{brand} {sku}")
-            logger.info(f"[{task_id}] Subiendo nueva imagen: {processed_image_url}")
+            logger.info(f"[{task_id}] Subiendo nueva imagen: {upload_url}")
             # Principal → primera en la galería; secundaria → después de las que quedan
             remaining = [img for img in existing_images if img.get("id") not in store_result["deleted_images"]]
             sort_order = 0 if is_thumbnail else max([img.get("sort_order") or 0 for img in remaining] + [0]) + 1
             store_result["is_thumbnail"] = is_thumbnail
             success, result = upload_product_image(
                 bc_product_id,
-                processed_image_url,
+                upload_url,
                 access_token,
                 store_hash,
                 client_id,

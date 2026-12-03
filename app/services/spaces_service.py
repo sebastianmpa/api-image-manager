@@ -71,13 +71,13 @@ def upload_image_to_spaces(file_bytes, filename, content_type):
         # Formato: https://bucket.sfo3.digitaloceanspaces.com/filename
         url = f"https://{DO_SPACES_BUCKET}.sfo3.digitaloceanspaces.com/{safe_filename}"
         
-        print(f"✓ Imagen subida: {safe_filename} (tamaño: {len(file_bytes)} bytes)")
+        print(f"[OK] Imagen subida: {safe_filename} (tamaño: {len(file_bytes)} bytes)")
         print(f"  URL: {url}")
         print(f"  Longitud URL: {len(url)} caracteres")
         
         return url
     except Exception as e:
-        print(f"✗ Error subiendo {safe_filename}: {str(e)}")
+        print(f"[ERROR] Error subiendo {safe_filename}: {str(e)}")
         raise
 
 
