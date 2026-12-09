@@ -25,6 +25,7 @@ class BigCommerceImageUploadRequest(BaseModel):
     is_diagram: bool = Field(False, description="True si la imagen es un diagrama (__IMG = DGR); False = foto (__IMG = NWM)")
     is_thumbnail: bool = Field(True, description="True = imagen PRINCIPAL del producto en BigCommerce (is_thumbnail); False = imagen secundaria de la galería")
     email: Optional[str] = Field(None, description="Opcional: quién sube la imagen; queda en el reporte de imágenes aprobadas")
+    replace_existing: bool = Field(True, description="True (default) = REEMPLAZO: después de subir esta imagen se eliminan las que el producto ya tenía en BigCommerce. Si se suben varias imágenes del mismo producto con llamadas separadas, mandar true solo en la primera y false en las demás (si no, cada una borra la anterior)")
 
     @validator('brand')
     def brand_not_empty(cls, v):
@@ -72,7 +73,7 @@ def bigcommerce_status(stores_ok: int, stores_failed: int) -> str:
     return "failed"
 
 
-def run_bigcommerce_upload(brand: str, sku: str, processed_image_url: str, task_id: str, is_diagram: bool = False, is_thumbnail: bool = True, approval: Optional[dict] = None) -> dict:
+def run_bigcommerce_upload(brand: str, sku: str, processed_image_url: str, task_id: str, is_diagram: bool = False, is_thumbnail: bool = True, approval: Optional[dict] = None, replace_existing: bool = False, replace_state: Optional[dict] = None) -> dict:
     """
     Sube una imagen a BigCommerce (bloqueante) y devuelve el resultado por tienda.
 
@@ -86,6 +87,10 @@ def run_bigcommerce_upload(brand: str, sku: str, processed_image_url: str, task_
          como aprobada en MySQL (image_candidate_approvals) con el resultado por tienda
     """
     stores_ok, stores_failed, errors, product_url = 0, 0, [], None
+    # replace_state: estado compartido entre las imágenes de una misma subida; reemplaza hasta que
+    # una imagen se sube bien (si la primera falla, la siguiente hace el reemplazo)
+    if replace_state is not None:
+        replace_existing = replace_state.get("replace", False)
     try:
         logger.info(f"[{task_id}] Tarea recibida: brand={brand}, sku={sku}, is_diagram={is_diagram}, is_thumbnail={is_thumbnail}")
         result = process_bigcommerce_image_update(
@@ -95,11 +100,14 @@ def run_bigcommerce_upload(brand: str, sku: str, processed_image_url: str, task_
             task_id=task_id,
             is_diagram=is_diagram,
             is_thumbnail=is_thumbnail,
+            replace_existing=replace_existing,
         )
         stores_ok = sum(1 for s in result["stores_processed"] if s.get("uploaded_image_id"))
         stores_failed = len(result["stores_processed"]) - stores_ok
         errors = [str(e) for e in result.get("errors") or []]
         product_url = result.get("product_url")
+        if replace_state is not None and stores_ok:
+            replace_state["replace"] = False
         logger.info(
             f"[{task_id}] Tarea completada: "
             f"productos={result['products_found']}, "
@@ -129,10 +137,11 @@ def run_bigcommerce_upload(brand: str, sku: str, processed_image_url: str, task_
     }
 
 
-def process_bigcommerce_upload(brand: str, sku: str, processed_image_url: str, original_image_url: str, task_id: str, is_diagram: bool = False, is_thumbnail: bool = True, approval: Optional[dict] = None):
+def process_bigcommerce_upload(brand: str, sku: str, processed_image_url: str, original_image_url: str, task_id: str, is_diagram: bool = False, is_thumbnail: bool = True, approval: Optional[dict] = None, replace_existing: bool = False, replace_state: Optional[dict] = None):
     """Tarea en background (sync: Starlette la corre en un hilo y no bloquea el event loop)."""
     run_bigcommerce_upload(brand, sku, processed_image_url, task_id, is_diagram=is_diagram,
-                           is_thumbnail=is_thumbnail, approval=approval)
+                           is_thumbnail=is_thumbnail, approval=approval, replace_existing=replace_existing,
+                           replace_state=replace_state)
 
 
 # ==================== ENDPOINTS ====================
@@ -155,6 +164,8 @@ async def upload_image_to_bigcommerce(
     - `original_image_url`: URL de la imagen original
     - `is_diagram` (opcional, default false): true si es un diagrama
     - `is_thumbnail` (opcional, default true): true = imagen principal del producto; false = secundaria
+    - `replace_existing` (opcional, default true): true = reemplaza las imágenes que el producto ya tenía
+      en BigCommerce (se borran después de subir esta); false = se agrega a las existentes
     
     **Respuesta:**
     - `200 OK`: Tarea iniciada en segundo plano
@@ -196,6 +207,7 @@ async def upload_image_to_bigcommerce(
         is_diagram=request.is_diagram,
         is_thumbnail=request.is_thumbnail,
         approval={"source": BIGCOMMERCE_UPLOAD_SOURCE, "email": request.email},
+        replace_existing=request.replace_existing,
     )
 
     logger.info(f"✓ Tarea iniciada: {task_id} ({request.brand}/{request.sku})")

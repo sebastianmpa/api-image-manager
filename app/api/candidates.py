@@ -398,6 +398,7 @@ def approve_images(
             })
             continue
         thumb_by_url = dict(zip(result.imageUrls, thumbs)) if thumbs is not None else {}
+        replace_next = True  # la primera imagen que se sube de este producto reemplaza las que ya tenía
 
         products = search_products_by_brand_and_sku(brand, mpn)
         product_url = build_product_url(products)
@@ -432,6 +433,7 @@ def approve_images(
                     brand=brand, sku=mpn, processed_image_url=url, task_id=task_id,
                     is_diagram=bool((candidate or processed_doc or {}).get("isDiagram")),
                     is_thumbnail=thumb_by_url.get(url, True),
+                    replace_existing=replace_next,
                 )
             except Exception as e:
                 images_out.append({"imageUrl": url, "ok": False, "error": f"Error subiendo a BigCommerce: {e}"})
@@ -444,6 +446,7 @@ def approve_images(
                 images_out.append({"imageUrl": url, "ok": False,
                                    "error": "BigCommerce no aceptó la imagen: " + ("; ".join(errors) or "sin detalle")})
                 continue
+            replace_next = False
 
             bc_data = {
                 "processedMethod": "approve_images",
@@ -574,6 +577,9 @@ async def upload_product_image_endpoint(
     4. Encola el envío de esa imagen a BigCommerce (una tarea en background por imagen,
        ya que ese servicio solo acepta una imagen a la vez). El custom field __IMG
        queda en "DGR" o "NWM" según el is_diagram de esa imagen puntual.
+    5. REEMPLAZO: la primera imagen que se sube bien a BigCommerce borra las que el producto ya
+       tenía (se borran después de subirla, así nunca queda sin imagen); las demás de esta misma
+       subida se suman a ella.
 
     `is_diagram` debe tener exactamente la misma cantidad de valores que `files`,
     en el mismo orden (posición 0 de is_diagram ↔ posición 0 de files, etc.).
@@ -595,6 +601,9 @@ async def upload_product_image_endpoint(
 
     created = []
     failed = []
+    # Reemplazo: la primera imagen que llega a BigCommerce borra las que el producto ya tenía;
+    # las demás de esta misma subida se suman a ella
+    replace_state = {"replace": True}
 
     for idx, (file, diagram_flag, thumbnail_flag) in enumerate(zip(files, is_diagram, thumbnail_flags)):
         try:
@@ -621,6 +630,7 @@ async def upload_product_image_endpoint(
                 # Subida manual = imagen aprobada: queda en MySQL con el resultado de BigCommerce
                 approval={"source": MANUAL_UPLOAD_SOURCE, "email": email, "lote": candidate.get("lote"),
                           "candidate_id": str(candidate["_id"])},
+                replace_state=replace_state,
             )
 
             created.append({
@@ -720,6 +730,7 @@ async def _run_manual_upload(job: dict, queue: asyncio.Queue, items: list, brand
                 # Subida manual = imagen aprobada: queda en MySQL con el resultado de BigCommerce
                 {"source": MANUAL_UPLOAD_SOURCE, "email": email, "lote": candidate.get("lote"),
                  "candidate_id": str(candidate["_id"])},
+                False, replace_state,
             )
             logger.info(f"[{job['uploadId']}] imagen {idx}: BigCommerce {time.time() - t0:.1f}s ({bc['status']})")
             advance()
@@ -738,6 +749,8 @@ async def _run_manual_upload(job: dict, queue: asyncio.Queue, items: list, brand
             emit("image_done", index=idx, **created[-1])
 
         bc_task = None
+        # La primera imagen que llega bien a BigCommerce reemplaza las que el producto ya tenía; las demás se suman
+        replace_state = {"replace": True}
         for idx, (filename, contents, diagram_flag, thumbnail_flag) in enumerate(items):
             image = job["images"][idx]
             steps_before = state["steps_done"]

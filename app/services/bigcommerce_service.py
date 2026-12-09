@@ -638,8 +638,14 @@ def process_bigcommerce_image_update(
     task_id: str,
     is_diagram: bool = False,
     is_thumbnail: bool = True,
+    replace_existing: bool = False,
 ) -> Dict:
     """
+    replace_existing: True = REEMPLAZO: después de subir la nueva se eliminan todas las imágenes que
+                      el producto tenía (en cada tienda). Se usa en la primera imagen de cada subida;
+                      las siguientes de la misma subida van con False para sumarse a la primera.
+                      False = solo se borran si el producto tenía el logo del proveedor (__IMG=LOGO).
+
     Orquesta el proceso completo:
       1. Buscar producto en MongoDB
       2. Obtener credenciales de tienda desde MySQL
@@ -732,7 +738,14 @@ def process_bigcommerce_image_update(
             )
             is_logo_placeholder = (current_img_value or "").strip().upper() == "LOGO"
 
-            if is_logo_placeholder:
+            if replace_existing:
+                # Reemplazo: las imágenes actuales se borran DESPUÉS de subir la nueva (si la subida
+                # falla, el producto conserva las que tenía y nunca queda sin imagen)
+                logger.info(
+                    f"[{task_id}] Reemplazo → se subirá la nueva y luego se eliminarán las "
+                    f"{len(existing_images)} imagen(es) existente(s)"
+                )
+            elif is_logo_placeholder:
                 logger.info(
                     f"[{task_id}] __IMG='LOGO' → eliminando {len(existing_images)} imagen(es) existente(s)..."
                 )
@@ -758,7 +771,8 @@ def process_bigcommerce_image_update(
             product_name = product.get("PRODUCTNAME", f"{brand} {sku}")
             logger.info(f"[{task_id}] Subiendo nueva imagen: {upload_url}")
             # Principal → primera en la galería; secundaria → después de las que quedan
-            remaining = [img for img in existing_images if img.get("id") not in store_result["deleted_images"]]
+            remaining = [] if replace_existing else [
+                img for img in existing_images if img.get("id") not in store_result["deleted_images"]]
             sort_order = 0 if is_thumbnail else max([img.get("sort_order") or 0 for img in remaining] + [0]) + 1
             store_result["is_thumbnail"] = is_thumbnail
             success, result = upload_product_image(
@@ -775,6 +789,18 @@ def process_bigcommerce_image_update(
             if success:
                 store_result["uploaded_image_id"] = result
                 logger.info(f"[{task_id}] ✅ Imagen actualizada en store={store_id}, product={bc_product_id}")
+
+                if replace_existing:
+                    for img in existing_images:
+                        img_id = img.get("id")
+                        if not img_id or str(img_id) == str(result):
+                            continue
+                        ok, msg = delete_product_image(bc_product_id, img_id, access_token, store_hash, client_id)
+                        if ok:
+                            store_result["deleted_images"].append(img_id)
+                        else:
+                            logger.warning(f"[{task_id}] No se pudo eliminar imagen anterior {img_id}: {msg}")
+                    logger.info(f"[{task_id}] Reemplazo: {len(store_result['deleted_images'])} imagen(es) anterior(es) eliminada(s)")
 
                 # 7. Upsert custom field __IMG = "NWM" (imagen) o "DGR" (diagrama)
                 logger.info(f"[{task_id}] Actualizando custom field __IMG={img_field_value}...")
